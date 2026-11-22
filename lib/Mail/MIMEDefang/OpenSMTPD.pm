@@ -293,7 +293,7 @@ sub parse_headers {
 
 =head2 header_value($header)
 
-The unfolded value of a header returned by L</parse_headers>, without the
+The unfolded value of a header returned by C<parse_headers>, without the
 leading white space.
 
 =cut
@@ -380,8 +380,8 @@ sub parse_results {
 
 =head2 apply_header_ops(\@headers, \@ops)
 
-Applies the header changes from L</parse_results> to the headers from
-L</parse_headers>, in order, the way libmilter would, and returns the
+Applies the header changes from C<parse_results> to the headers from
+C<parse_headers>, in order, the way libmilter would, and returns the
 resulting list of physical header lines.  The input is not modified.
 
  H  add a header at the end

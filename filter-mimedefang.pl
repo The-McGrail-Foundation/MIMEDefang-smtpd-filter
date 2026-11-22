@@ -49,13 +49,44 @@ The program has some parameters to modify its behavior.
 
 -H	performs a HELO check by calling filter_helo sub in mimedefang-filter(5)
 
+-s	calls filter_sender sub in mimedefang-filter(5) for every MAIL FROM
+
+-t	calls filter_recipient sub in mimedefang-filter(5) for every RCPT TO,
+	each recipient is accepted or rejected on its own
+
 -X	Do not add an X-Scanned-By: header.
+
+-m socket	path of the mimedefang-multiplexor(8) socket,
+	default /var/spool/MIMEDefang/mimedefang-multiplexor.sock
+
+-z dir	MIMEDefang spool directory, default /var/spool/MIMEDefang
+
+-T secs	timeout for the multiplexor, default 30 seconds.  If it cannot be
+	reached or does not answer, mail is tempfailed with a 451.
+
+=head2 WHAT THE FILTER PASSES TO MIMEDEFANG
+
+Besides the sender, the accepted recipients (in angle brackets, like
+Sendmail) and the client address, the filter sets the C<tls_version>,
+C<cipher> and C<cipher_bits> macros for TLS sessions and C<auth_authen> for
+authenticated ones, so they can be read from C<%SendmailMacros>.
+The queue ID is the smtpd(8) envelope id, or its message id before the
+envelope exists (during filter_sender and filter_recipient).
 
 =head2 BUGS AND LIMITATIONS
 
-Some features that are available in MIMEDefang are not implemented.
-In particular action_discard(), action_quarantine_entire_message(), add_recipient(),
-delete_recipient() and change_sender() are not available.
+Some features that are available in MIMEDefang are not implemented because
+smtpd-filters(7) cannot express them once the message has been accepted:
+add_recipient(), delete_recipient() and change_sender() are not available, nor
+is quarantining a message in the MTA queue (action_sm_quarantine()), and the
+tarpit delay returned by filter_relay() and friends is ignored.
+Requests for them are logged at "warning" level and mail is delivered.
+action_discard() is ignored.
+
+=head1 SEE ALSO
+
+mimedefang(8), mimedefang-filter(5), mimedefang-protocol(7), smtpd.conf(5),
+smtpd-filters(7), L<Mail::MIMEDefang::OpenSMTPD>
 
 =cut
 

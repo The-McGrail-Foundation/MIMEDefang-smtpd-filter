@@ -6,7 +6,7 @@ MIMEDefang-smtpd-filter is an OpenSMTPD filter to integrate MIMEDefang and OpenS
 
 To enable the filter just add the following lines into your smtpd.conf:
 
-    filter "mimedefang" proc-exec "filter-mimedefang" user _mdefang group _mdefang
+    filter "mimedefang" proc-exec "filter-mimedefang.pl" user _mdefang group _mdefang
     listen on all filter "mimedefang"
 
 The program has some parameters to modify its behavior.
@@ -52,9 +52,9 @@ From a source checkout or tarball:
     make test
     make install
 
-filter-mimedefang.pl is installed as /usr/local/libexec/smtpd/filter-mimedefang, where
+filter-mimedefang.pl is installed in /usr/local/libexec/smtpd, where
 smtpd(8) looks up a relative proc-exec path, and its man page as
-filter-mimedefang(1).  If INSTALL_BASE or PREFIX is given (for example by
+filter-mimedefang.pl(1).  If INSTALL_BASE or PREFIX is given (for example by
 local::lib), the filter goes to that tree's bin directory instead and
 smtpd.conf needs its full path.  The directory can also be set explicitly:
 

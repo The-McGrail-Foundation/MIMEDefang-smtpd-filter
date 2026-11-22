@@ -22,14 +22,11 @@ WriteMakefile(
     ABSTRACT_FROM    => 'lib/Mail/MIMEDefang/OpenSMTPD.pm',
     LICENSE          => 'mit',
     MIN_PERL_VERSION => '5.016',
-    # filter-mimedefang.pl is installed as filter-mimedefang, the copy is
-    # made by the rule in MY::postamble below
-    EXE_FILES        => ['filter-mimedefang'],
+    EXE_FILES        => ['filter-mimedefang.pl'],
     %script_dir,
     MAN1PODS => {
-        'filter-mimedefang.pl' => '$(INST_MAN1DIR)/filter-mimedefang.$(MAN1EXT)',
+        'filter-mimedefang.pl' => '$(INST_MAN1DIR)/filter-mimedefang.pl.$(MAN1EXT)',
     },
-    clean => { FILES => 'filter-mimedefang' },
     # list the module explicitly, so nothing else at the top level is
     # picked up as a library file
     PM => {
@@ -75,10 +72,3 @@ WriteMakefile(
     },
     test => { TESTS => 't/*.t' },
 );
-
-sub MY::postamble {
-    return <<'MAKE';
-filter-mimedefang: filter-mimedefang.pl
-	$(CP) filter-mimedefang.pl filter-mimedefang
-MAKE
-}

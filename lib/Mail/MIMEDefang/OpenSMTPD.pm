@@ -154,9 +154,9 @@ answer.
 
 sub parse_mx_reply {
     my ($text) = @_;
-    return unless defined $text;
+    return undef unless defined $text;    ## no critic (ProhibitExplicitReturnUndef)
     $text =~ s/\s+$//;
-    return
+    return undef    ## no critic (ProhibitExplicitReturnUndef)
         unless $text
         =~ /^ok\s+(-?\d+)(?:\s+(\S+))?(?:\s+(\S+))?(?:\s+(\S+))?(?:\s+(\d+))?/;
     my %r = (
@@ -181,7 +181,7 @@ for C<reject>.
 
 sub reply_to_decision {
     my ( $r, $default ) = @_;
-    return ( 'reject', '451 Temporary failure, please try again later.' )
+    return ( 'reject', '451 4.3.0 Temporary failure, please try again later.' )
         if not defined $r;
 
     my $st = $r->{status};

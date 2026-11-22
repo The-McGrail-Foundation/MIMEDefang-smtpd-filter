@@ -68,37 +68,46 @@ use IO::Socket::UNIX;
 use Mail::MIMEDefang;
 use Mail::MIMEDefang::Utils;
 use OpenSMTPd::Filter;
+use Mail::MIMEDefang::OpenSMTPD qw(
+    split_addr relay_hostname encode_command mx_request
+    parse_mx_reply reply_to_decision
+);
 
 # This lets us see if there are other modules we may need to preload
 unshift @INC, sub { carp "Attempted to load $_[1]"; return };
 
 my $MDSPOOL_PATH = '/var/spool/MIMEDefang/';
 my $SOCK_PATH    = '/var/spool/MIMEDefang/mimedefang-multiplexor.sock';
+my $MX_TIMEOUT   = 30;
 
 use constant HAS_UNVEIL => eval { require OpenBSD::Unveil; };
 use constant HAS_PLEDGE => eval { require OpenBSD::Pledge; };
 
 my %opts;
-getopts( 'dHrX', \%opts );
+getopts( 'dHrXm:z:T:', \%opts ) or die "usage: $0 [-dHrX] [-m socket] [-z spooldir] [-T timeout]\n";
 
 my $debug      = 0;
-my $relaycheck  = 0;
+my $relaycheck = 0;
 my $helocheck  = 0;
 my $xscannedby = 1;
 
 our $SyslogFacility = "mail";
 
-if ( defined $opts{d} ) {
-    $debug = 1;
-}
-if ( defined $opts{H} ) {
-    $helocheck = 1;
-}
-if ( defined $opts{r} ) {
-    $relaycheck = 1;
-}
-if ( defined $opts{X} ) {
-    $xscannedby = 0;
+$debug      = 1 if defined $opts{d};
+$helocheck  = 1 if defined $opts{H};
+$relaycheck = 1 if defined $opts{r};
+$xscannedby = 0 if defined $opts{X};
+$SOCK_PATH  = $opts{m} if defined $opts{m};
+$MDSPOOL_PATH = $opts{z} if defined $opts{z};
+$MX_TIMEOUT = $opts{T} if defined $opts{T} and $opts{T} =~ /^[1-9]\d*$/;
+$MDSPOOL_PATH .= '/' if $MDSPOOL_PATH !~ m{/$};
+
+# Routine messages are only logged at "info" in debug mode, otherwise at
+# "debug", so that a busy server does not fill the mail log.
+sub _log {
+    my ( $level, $msg ) = @_;
+    $level = ( $debug ? 'info' : 'debug' ) if $level eq 'routine';
+    eval { md_syslog( $level, $msg ); 1 } or warn "$level: $msg\n";
 }
 
 if (HAS_UNVEIL) {
@@ -134,28 +143,6 @@ my $filter = OpenSMTPd::Filter->new(
 
 $filter->ready;
 
-sub _connect {
-    my $state = shift;
-
-    my $src  = $state->{src};
-    my $dest = $state->{dest};
-
-    my @src_addr  = split /\:/, $src;
-    my $src_port  = pop @src_addr;
-    my @dest_addr = split /\:/, $dest;
-    my $dest_port = pop @dest_addr;
-
-    my $client = IO::Socket::UNIX->new(
-        Type => SOCK_STREAM(),
-        Peer => $SOCK_PATH,
-    );
-
-    if(not defined $client) {
-      return;
-    } else {
-      return ($client, $src_addr[0], $src_port, $dest_addr[0], $dest_port);
-    }
-}
 
 sub _read_headers {
     my ( $message, $lines ) = @_;
@@ -193,18 +180,8 @@ sub _read_headers {
 }
 
 sub _get_realip {
-    my $ip = shift;
-
-    my $realip;
-    if ( $ip =~ /\[/ ) {
-        # ipv6
-        $realip = ( split( /\]/, $ip ) )[0];
-    }
-    else {
-        # ipv4
-        $realip = ( split( /\:/, $ip ) )[0];
-    }
-    return $realip;
+    my ($ip) = split_addr(shift);
+    return $ip;
 }
 
 sub _delete_header {
@@ -227,122 +204,68 @@ sub _delete_header {
     return @endlines;
 }
 
+# Queue ID of the current transaction as MIMEDefang knows it.
+sub _qid {
+    my ($s) = @_;
+    my $m = $s->{state}->{message};
+    return 'NOQUEUE' if not $m;
+    return $m->{'envelope-id'} // $m->{'message-id'} // 'NOQUEUE';
+}
+
+# Ask the multiplexor a relayok/helook/senderok/recipok question and turn the
+# answer into an smtpd(8) filter decision.
+sub _ask {
+    my ( $s, $what, $default_text, @cmd ) = @_;
+
+    my $reply = mx_request( $SOCK_PATH, $MX_TIMEOUT, encode_command(@cmd) );
+    _log( 'warning', "no answer from the multiplexor for $what" )
+        if not defined $reply;
+
+    my $parsed = parse_mx_reply($reply);
+    my ( $action, $text ) = reply_to_decision( $parsed, $default_text );
+    if ( $action eq 'accept' ) {
+        $s->{state}->{md_accepted} = 1;    # no more filtering for this session
+        return 'proceed';
+    }
+    if ( $action eq 'discard' ) {
+        _log( 'warning', "$what: discard is not supported by smtpd-filters(7), continuing" );
+        return 'proceed';
+    }
+    return 'proceed' if $action eq 'proceed';
+    return reject => $text;
+}
+
 sub relay_check {
     my ( $phase, $s ) = @_;
 
-    return 'proceed' if $relaycheck ne 1;
+    return 'proceed' if not $relaycheck or $s->{state}->{md_accepted};
 
-    my $buffer;
-    my $errno;
-    my $ret;
-    my ( $socket, $sockret );
+    my $state = $s->{state};
+    my $event = $s->{events}->[-1] // {};
+    my ( $src_ip, $src_port ) = split_addr( $state->{src} // $event->{src} );
+    my ( $dst_ip, $dst_port ) = split_addr( $state->{dest} );
+    my $host = relay_hostname( $state->{rdns} // $event->{rdns}, $src_ip );
 
-    my ($client, $src_addr, $src_port, $dest_addr, $dest_port) = _connect($s->{state});
-
-    return reject => '451 Temporary failure, please try again later.'
-      if not defined $client;
-
-    md_syslog("Warning", "checking relay from ip $src_addr");
-    if ( $client and $client->connected() ) {
-        $sockret =
-          $client->send( 'relayok '
-              . $src_addr . ':' . $src_port . ' '
-              . $s->{state}->{rdns} . ' '
-              . $src_port . ''
-              . $dest_addr . ':' . $dest_port . ' '
-              . $dest_port
-              . "\n" );
-        return reject => '451 Temporary failure, please try again later.'
-          if not defined $sockret;
-        $sockret = $client->shutdown(SHUT_WR);
-        return reject => '451 Temporary failure, please try again later.'
-          if not defined $sockret;
-
-        $sockret = $client->recv( $buffer, 1024 );
-        return reject => '451 Temporary failure, please try again later.'
-          if not defined $sockret;
-        $sockret = $client->shutdown(SHUT_RD);
-        return reject => '451 Temporary failure, please try again later.'
-          if not defined $sockret;
-    }
-    else {
-        return reject => '451 Temporary failure, please try again later.';
-    }
-
-    if ( $buffer =~ /ok\s+([0-9-]+)\s+(.*)/ ) {
-        $errno = $1;
-        $ret   = $2;
-
-        if ($errno eq -1) {
-            return reject => '451 Temporary failure, please try again later.'
-        }
-        return reject => '550 relay not allowed.' if($errno eq 0);
-        return 'proceed' if $errno eq 1;
-    }
-    return 'proceed';
+    _log( 'routine', "checking relay from ip $src_ip" );
+    return _ask( $s, "relay $src_ip", 'relay not allowed.',
+        'relayok', $src_ip, $host, $src_port, $dst_ip, $dst_port, _qid($s) );
 }
 
 sub helo_check {
     my ( $phase, $s ) = @_;
 
-    return 'proceed' if $helocheck ne 1;
+    return 'proceed' if not $helocheck or $s->{state}->{md_accepted};
 
-    my $buffer;
-    my $identity;
-    my $errno;
-    my $ret;
-    my ( $socket, $sockret );
+    my $state    = $s->{state};
+    my $event    = $s->{events}->[-1] // {};
+    my $identity = $event->{identity} // $state->{identity} // 'UNKNOWN';
+    my ( $src_ip, $src_port ) = split_addr( $state->{src} );
+    my ( $dst_ip, $dst_port ) = split_addr( $state->{dest} );
+    my $host = relay_hostname( $state->{rdns}, $src_ip );
 
-    my ($client, $src_addr, $src_port, $dest_addr, $dest_port) = _connect($s->{state});
-
-    return reject => '451 Temporary failure, please try again later.'
-      if not defined $client;
-
-    foreach my $ev ( @{ $s->{events} } ) {
-        if ( defined( $ev->{phase} ) and ( $ev->{phase} eq $phase ) ) {
-            $identity = $ev->{identity};
-        }
-    }
-
-    md_syslog("Warning", "checking helo $identity");
-    if ( $client and $client->connected() ) {
-        $sockret =
-          $client->send( 'helook '
-              . $src_addr . ':' . $src_port . ' '
-              . $s->{state}->{hostname} . ' '
-              . $identity . ' '
-              . $src_port . ''
-              . $dest_addr . ':' . $dest_port . ' '
-              . $dest_port
-              . "\n" );
-        return reject => '451 Temporary failure, please try again later.'
-          if not defined $sockret;
-        $sockret = $client->shutdown(SHUT_WR);
-        return reject => '451 Temporary failure, please try again later.'
-          if not defined $sockret;
-
-        $sockret = $client->recv( $buffer, 1024 );
-        return reject => '451 Temporary failure, please try again later.'
-          if not defined $sockret;
-        $sockret = $client->shutdown(SHUT_RD);
-        return reject => '451 Temporary failure, please try again later.'
-          if not defined $sockret;
-    }
-    else {
-        return reject => '451 Temporary failure, please try again later.';
-    }
-
-    if ( $buffer =~ /ok\s+([0-9-]+)\s+(.*)/ ) {
-        $errno = $1;
-        $ret   = $2;
-
-        if ($errno eq -1) {
-            return reject => '451 Temporary failure, please try again later.'
-        }
-        return reject => '550 EHLO failure, go away.' if($errno eq 0);
-        return 'proceed' if $errno eq 1;
-    }
-    return 'proceed';
+    _log( 'routine', "checking helo $identity" );
+    return _ask( $s, "helo $identity", 'EHLO failure, go away.',
+        'helook', $src_ip, $host, $identity, $src_port, $dst_ip, $dst_port, _qid($s) );
 }
 
 sub data_save {
@@ -356,7 +279,6 @@ sub data_save {
 
     my ( $fh, $fi, $fc );
     my $subject;
-    my $sockret;
 
     ( $subject, @headers ) = _read_headers( $message, \@lines );
     if ( not @headers ) {
@@ -407,31 +329,14 @@ sub data_save {
     print $fc "F\n";
     close $fc;
 
-    my ($client, $src_addr, $src_port, $dest_addr, $dest_port) = _connect($s->{state});
-    return if not defined $client;
-
-    my $buffer;
-    md_syslog("Warning", "checking message $message->{'envelope-id'}");
-    if ( $client and $client->connected() ) {
-        $sockret =
-          $client->send( "scan $message->{'envelope-id'} "
-              . $message->{'md_spool_dir'}
-              . "\n" );
-        return if not defined $sockret;
-        $sockret = $client->shutdown(SHUT_WR);
-        return if not defined $sockret;
-
-        $sockret = $client->recv( $buffer, 1024 );
-        return if not defined $sockret;
-        $sockret = $client->shutdown(SHUT_RD);
-        return if not defined $sockret;
-        $client->close();
-        $message->{md_status} = $buffer;
-    }
-    else {
+    _log( 'routine', "checking message $message->{'envelope-id'}" );
+    my $buffer = mx_request( $SOCK_PATH, $MX_TIMEOUT,
+        encode_command( 'scan', $message->{'envelope-id'}, $message->{md_spool_dir} ) );
+    if ( not defined $buffer ) {
         $message->{md_status} = 'temp_error';
         return;
     }
+    $message->{md_status} = $buffer;
 
     my $nbody_path =
       $message->{md_spool_dir} . '/NEWBODY';

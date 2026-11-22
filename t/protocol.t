@@ -43,7 +43,7 @@ is_deeply [ reply_to_decision( $r, 'relay not allowed' ) ],
 
 is( ( reply_to_decision( parse_mx_reply("ok 2 ? 250 2.1.0 0") ) )[0], 'accept',  'ok 2' );
 is( ( reply_to_decision( parse_mx_reply("ok 3 ? 250 2.1.0 0") ) )[0], 'discard', 'ok 3' );
-is( ( reply_to_decision( undef, 'x' ) )[1], '451 Temporary failure, please try again later.',
+is( ( reply_to_decision( undef, 'x' ) )[1], '451 4.3.0 Temporary failure, please try again later.',
     'no answer is a tempfail' );
 is parse_mx_reply('error: boom'), undef, 'not an ok answer';
 

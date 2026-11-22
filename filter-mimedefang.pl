@@ -86,11 +86,14 @@ use constant HAS_UNVEIL => eval { require OpenBSD::Unveil; };
 use constant HAS_PLEDGE => eval { require OpenBSD::Pledge; };
 
 my %opts;
-getopts( 'dHrXm:z:T:', \%opts ) or die "usage: $0 [-dHrX] [-m socket] [-z spooldir] [-T timeout]\n";
+getopts( 'dHrstXm:z:T:', \%opts )
+  or die "usage: $0 [-dHrstX] [-m socket] [-z spooldir] [-T timeout]\n";
 
 my $debug      = 0;
 my $relaycheck = 0;
 my $helocheck  = 0;
+my $sendercheck    = 0;
+my $recipientcheck = 0;
 my $xscannedby = 1;
 
 our $SyslogFacility = "mail";
@@ -98,6 +101,8 @@ our $SyslogFacility = "mail";
 $debug      = 1 if defined $opts{d};
 $helocheck  = 1 if defined $opts{H};
 $relaycheck = 1 if defined $opts{r};
+$sendercheck    = 1 if defined $opts{s};
+$recipientcheck = 1 if defined $opts{t};
 $xscannedby = 0 if defined $opts{X};
 $SOCK_PATH  = $opts{m} if defined $opts{m};
 $MDSPOOL_PATH = $opts{z} if defined $opts{z};
@@ -125,6 +130,16 @@ if (HAS_PLEDGE) {
     pledge(qw( rpath wpath cpath prot_exec unix )) || croak "Unable to pledge: $!";
 }
 
+my %smtp_in = (
+    'connect'    => \&relay_check,
+    'helo'       => \&helo_check,
+    'ehlo'       => \&helo_check,
+    'data-lines' => \&data_save,
+    'commit'     => \&data_check,
+);
+$smtp_in{'mail-from'} = \&sender_check    if $sendercheck;
+$smtp_in{'rcpt-to'}   = \&recipient_check if $recipientcheck;
+
 my $filter = OpenSMTPd::Filter->new(
     debug => $debug,
     on    => {
@@ -133,15 +148,7 @@ my $filter = OpenSMTPd::Filter->new(
             'tx-reset'        => \&cleanup,
             'tx-rollback'     => \&cleanup,
         } },
-        filter => {
-            'smtp-in' => {
-                'connect'    => \&relay_check,
-                'helo'       => \&helo_check,
-                'ehlo'       => \&helo_check,
-                'data-lines' => \&data_save,
-                'commit'     => \&data_check,
-            }
-        }
+        filter => { 'smtp-in' => \%smtp_in },
     }
 );
 
@@ -270,6 +277,59 @@ sub _read_file {
     return $text;
 }
 
+# The message being built.  smtpd(8) normally reports tx-begin before it asks
+# for the sender, but do not depend on it.
+sub _current_message {
+    my ($state) = @_;
+    return $state->{message} // ( $state->{md_tmp} //= {} );
+}
+
+sub sender_check {
+    my ( $phase, $s ) = @_;
+
+    my $state = $s->{state};
+    return 'proceed' if not $sendercheck or $state->{md_accepted};
+
+    my $message = _current_message($state);
+    my $sender  = $s->{events}->[-1]->{address} // '';
+    my ($ip)    = split_addr( $state->{src} );
+    my $host    = relay_hostname( $state->{rdns}, $ip );
+    my $dir     = _spool_dir($message);
+    return ( reject => '451 4.3.0 Temporary failure, please try again later.' )
+        if not defined $dir;
+
+    $sender = "<$sender>" if $sender !~ /^<.*>$/;
+    _log( 'routine', "checking sender $sender" );
+    return _ask( $s, "sender $sender", 'Sender address rejected.',
+        'senderok', $sender, $ip, $host, $state->{identity} // 'UNKNOWN',
+        $dir, _qid($s) );
+}
+
+sub recipient_check {
+    my ( $phase, $s ) = @_;
+
+    my $state = $s->{state};
+    return 'proceed' if not $recipientcheck or $state->{md_accepted};
+
+    my $message   = _current_message($state);
+    my $recipient = $s->{events}->[-1]->{address} // '';
+    my $sender    = $message->{'mail-from'} // '';
+    my ($ip)      = split_addr( $state->{src} );
+    my $host      = relay_hostname( $state->{rdns}, $ip );
+    my $dir       = _spool_dir($message);
+    return ( reject => '451 4.3.0 Temporary failure, please try again later.' )
+        if not defined $dir;
+
+    my ($first) = _recipients( $s, $message );
+    $first //= $recipient;
+    for ( $recipient, $sender, $first ) { $_ = "<$_>" if $_ !~ /^<.*>$/ }
+
+    _log( 'routine', "checking recipient $recipient" );
+    return _ask( $s, "recipient $recipient", 'Recipient address rejected.',
+        'recipok', $recipient, $sender, $ip, $host, $first,
+        $state->{identity} // 'UNKNOWN', $dir, _qid($s), undef, undef, undef );
+}
+
 sub data_save {
     my ( $phase, $s, $lines ) = @_;
     my @lines = @{$lines};
@@ -277,6 +337,11 @@ sub data_save {
     my $state   = $s->{state};
     my $message = $state->{message};
     return if not $message;
+
+    # A directory made by sender_check() before tx-begin was reported.
+    if ( my $tmp = delete $state->{md_tmp} ) {
+        $message->{$_} //= $tmp->{$_} for qw( md_spool_dir md_mx_id );
+    }
 
     # Drop the end of data marker; smtpd(8) gets it back from the module.
     pop @lines if @lines and $lines[-1] eq '.';
@@ -406,9 +471,10 @@ sub data_check {
 }
 
 # Remove the spool directories of every transaction of the session.
+# Remove the spool directories of every transaction of the session.
 sub cleanup {
     my ( $phase, $s ) = @_;
-    message_cleanup($_) for @{ $s->{messages} // [] };
+    message_cleanup($_) for @{ $s->{messages} // [] }, $s->{state}->{md_tmp} // ();
 }
 
 sub message_cleanup {

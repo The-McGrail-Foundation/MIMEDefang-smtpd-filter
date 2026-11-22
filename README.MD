@@ -1,3 +1,7 @@
+# MIMEDefang-smtpd-filter
+
+[![CI](https://github.com/The-McGrail-Foundation/MIMEDefang-smtpd-filter/actions/workflows/main.yml/badge.svg)](https://github.com/The-McGrail-Foundation/MIMEDefang-smtpd-filter/actions/workflows/main.yml) [![CPAN version](https://img.shields.io/cpan/v/Mail-MIMEDefang-OpenSMTPD)](https://metacpan.org/dist/Mail-MIMEDefang-OpenSMTPD) [![GitHub license](https://img.shields.io/github/license/The-McGrail-Foundation/MIMEDefang-smtpd-filter)](https://github.com/The-McGrail-Foundation/MIMEDefang-smtpd-filter/blob/main/LICENSE) [![Last commit](https://img.shields.io/github/last-commit/The-McGrail-Foundation/MIMEDefang-smtpd-filter)](https://github.com/The-McGrail-Foundation/MIMEDefang-smtpd-filter/commits/main)
+
 MIMEDefang-smtpd-filter is an OpenSMTPD filter to integrate MIMEDefang and OpenSMTPD.
 
 To enable the filter just add the following lines into your smtpd.conf:

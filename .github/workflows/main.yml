@@ -9,28 +9,22 @@ on:
 
 jobs:
   test:
-    strategy:
-      fail-fast: false
-      matrix:
-        perl: [ '5.16', '5.36', 'latest' ]
     runs-on: ubuntu-latest
-    name: Perl ${{ matrix.perl }}
+    container: debian:testing
 
     steps:
+      - name: Install packages
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          apt-get update
+          apt-get -y install --no-install-recommends ca-certificates git make perl cpanminus mimedefang
+          perl -MMail::MIMEDefang -e 'print "Mail::MIMEDefang $Mail::MIMEDefang::VERSION\n"'
       - name: Checkout code
         uses: actions/checkout@v6
-      - name: Install system packages
-        run: |
-          sudo apt-get update
-          sudo apt-get -y install libmilter-dev
-      - name: Set up Perl
-        uses: shogo82148/actions-setup-perl@v1
-        with:
-          perl-version: ${{ matrix.perl }}
-          install-modules-with: cpanm
       - name: Install Perl modules from CPAN
         run: |
-          cpanm -n Mail::MIMEDefang OpenSMTPd::Filter
+          cpanm -n OpenSMTPd::Filter
           cpanm -n --installdeps .
       - name: Build
         run: perl Makefile.PL && make

@@ -71,6 +71,8 @@ use OpenSMTPd::Filter;
 use Mail::MIMEDefang::OpenSMTPD qw(
     split_addr relay_hostname encode_command mx_request
     parse_mx_reply reply_to_decision
+    parse_headers header_value parse_results apply_header_ops
+    stuff_line unstuff_line
 );
 
 # This lets us see if there are other modules we may need to preload
@@ -144,65 +146,12 @@ my $filter = OpenSMTPd::Filter->new(
 $filter->ready;
 
 
-sub _read_headers {
-    my ( $message, $lines ) = @_;
-    my @lines = @{$lines};
-
-    my $subject;
-    my @headers = ();
-
-    if(Mail::MIMEDefang::Utils->can('gen_mx_id')) {
-      $message->{'md_mx_id'} = Mail::MIMEDefang::Utils::gen_mx_id();
-    }
-    if(defined $message->{'envelope-id'}) {
-      $message->{md_spool_dir} = $MDSPOOL_PATH . 'mdefang-' . $message->{'envelope-id'};
-    } elsif (defined $message->{'md_mx_id'}) {
-      $message->{md_spool_dir} = $MDSPOOL_PATH . 'mdefang-' . $message->{'md_mx_id'};
-    } else {
-      message_cleanup($message);
-      return reject => '550 System error, invalid Message-ID.'
-    }
-    mkdir( $message->{md_spool_dir} ) or return;
-    open( my $fh, '>',
-        $message->{md_spool_dir} . '/HEADERS' )
-      or return;
-    foreach my $ln (@lines) {
-        last if ( $ln =~ /^$/ );
-        if ( $ln =~ /^Subject\:(.*)/ ) {
-            $subject = percent_encode($1);
-        }
-        chomp $ln;
-        push @headers, $ln;
-        print $fh "$ln\n";
-    }
-    close $fh;
-    return ( $subject, @headers );
-}
 
 sub _get_realip {
     my ($ip) = split_addr(shift);
     return $ip;
 }
 
-sub _delete_header {
-    my $hkey = shift;
-    my $pos = shift;
-    my $lines = shift;
-    my @endlines = @{ $lines };
-
-    my $count = 1;
-    my $idx = 0;
-    foreach my $ln ( @endlines ) {
-      if($ln eq $hkey) {
-        if($pos eq $count) {
-          delete $endlines[$idx];
-        }
-        $count++;
-      }
-      $idx++;
-    }
-    return @endlines;
-}
 
 # Queue ID of the current transaction as MIMEDefang knows it.
 sub _qid {
@@ -268,40 +217,71 @@ sub helo_check {
         'helook', $src_ip, $host, $identity, $src_port, $dst_ip, $dst_port, _qid($s) );
 }
 
+# Create (or reuse) the MIMEDefang spool directory of a message.
+sub _spool_dir {
+    my ($message) = @_;
+
+    return $message->{md_spool_dir}
+        if defined $message->{md_spool_dir} and -d $message->{md_spool_dir};
+
+    if ( Mail::MIMEDefang::Utils->can('gen_mx_id') ) {
+        $message->{md_mx_id} //= Mail::MIMEDefang::Utils::gen_mx_id();
+    }
+    my $id = $message->{'envelope-id'} // $message->{md_mx_id};
+    return if not defined $id;
+
+    my $dir = $MDSPOOL_PATH . 'mdefang-' . $id;
+    return if not -d $dir and not mkdir $dir;
+    return $message->{md_spool_dir} = $dir;
+}
+
+sub _read_file {
+    my ($path) = @_;
+    open( my $fh, '<', $path ) or return;
+    local $/;
+    my $text = <$fh>;
+    close $fh;
+    return $text;
+}
+
 sub data_save {
     my ( $phase, $s, $lines ) = @_;
     my @lines = @{$lines};
 
-    my @headers = ();
-
     my $state   = $s->{state};
     my $message = $state->{message};
+    return if not $message;
 
-    my ( $fh, $fi, $fc );
+    # Drop the end of data marker; smtpd(8) gets it back from the module.
+    pop @lines if @lines and $lines[-1] eq '.';
+
+    if ( $state->{md_accepted} ) {    # an earlier check said "no more filtering"
+        $message->{md_status} = 'ok';
+        return @lines;
+    }
+
+    # Anything that goes wrong from here on is a tempfail at commit time.
+    $message->{md_status} = 'temp_error';
+
+    my ( $headers, $bodystart ) = parse_headers( \@lines );
+    return if not @{$headers};
+
+    my $dir = _spool_dir($message);
+    return if not defined $dir;
+
     my $subject;
+    my ($subject_header) = grep { $_->{lc} eq 'subject' } @{$headers};
+    $subject = percent_encode( header_value($subject_header) ) if $subject_header;
 
-    ( $subject, @headers ) = _read_headers( $message, \@lines );
-    if ( not @headers ) {
-        $message->{md_status} = 'temp_error';
-        return;
-    }
+    open( my $fh, '>', "$dir/HEADERS" ) or return;
+    print {$fh} "$_\n" for map { @{ $_->{lines} } } @{$headers};
+    close $fh;
 
-    open( $fi, '>',
-        $message->{md_spool_dir} . '/INPUTMSG' )
-      or return;
-
-    delete $lines[-1];
-    foreach my $ln (@lines) {
-      if ( $ln =~ /^\.(.+)$/ ) {
-        print $fi "$1\n";
-      } else {
-        print $fi "$ln\n";
-      }
-    }
+    open( my $fi, '>', "$dir/INPUTMSG" ) or return;
+    print {$fi} unstuff_line($_), "\n" for @lines;
     close $fi;
-    open( $fc, '>',
-        $message->{md_spool_dir} . '/COMMANDS' )
-      or return;
+
+    open( my $fc, '>', "$dir/COMMANDS" ) or return;
     my $sender = '<' . $message->{'mail-from'} . '>';
     print $fc "S$sender\n";
     print $fc "=mail_addr $sender\n";
@@ -331,173 +311,86 @@ sub data_save {
 
     _log( 'routine', "checking message $message->{'envelope-id'}" );
     my $buffer = mx_request( $SOCK_PATH, $MX_TIMEOUT,
-        encode_command( 'scan', $message->{'envelope-id'}, $message->{md_spool_dir} ) );
-    if ( not defined $buffer ) {
+        encode_command( 'scan', $message->{'envelope-id'}, $dir ) );
+    return if not defined $buffer;
+    $message->{md_status} = $buffer;
+    return if $buffer !~ /^ok\b/;    # "error: ..." is reported by data_check
+
+    my $results = _read_file("$dir/RESULTS");
+    if ( not defined $results ) {
+        _log( 'warning', "no RESULTS file for $message->{'envelope-id'}" );
         $message->{md_status} = 'temp_error';
         return;
     }
-    $message->{md_status} = $buffer;
+    my $res = $message->{md_result} = parse_results($results);
 
-    my $nbody_path =
-      $message->{md_spool_dir} . '/NEWBODY';
-    my @endlines;
-    my @nlines;
+    # A rejected message is not delivered, so there is nothing to rewrite.
+    return @lines if $res->{action};
 
-    my $rh;
-    my $ret;
-    my $newbody = 0;
-    my $newctype;
-    open( my $fr, '<',
-        $message->{md_spool_dir} . '/RESULTS' )
-      or return;
-    while ( my $lfr = <$fr> ) {
-        chomp $lfr;
-        if ( $lfr =~ /^I([a-z\-]+)\s+([0-9]+)\s+(.*)/i ) {
-            my $hkey = $1;
-            $rh->{$hkey}{pos} = $2;
-            $rh->{$hkey}{pos} //= 0;
-            $rh->{$hkey}{val} = $3;
-            my $hln = percent_decode($hkey) . ': ' . percent_decode( $rh->{$hkey}{val} );
-            if($rh->{$hkey}{pos} > 0) {
-              $rh->{$hkey}{pos}--;
-            }
-            splice @endlines, percent_decode($rh->{$hkey}{pos}), 0, $hln;
-        }
-        if ( $lfr =~ /^N([a-z\-]+)\s+([0-9]+)\s+(.*)/i ) {
-            my $hkey = $1;
-            $rh->{$hkey}{pos} = $2;
-            $rh->{$hkey}{pos} //= 0;
-            $rh->{$hkey}{val} = $3;
-            my $hln = percent_decode($hkey) . ': ' . percent_decode( $rh->{$hkey}{val} );
-            if($rh->{$hkey}{pos} > 0) {
-              $rh->{$hkey}{pos}--;
-            }
-            splice @endlines, percent_decode($rh->{$hkey}{pos}), 0, $hln;
-        }
-        if ( $lfr =~ /^J([a-z\-]+)\s+([0-9]+)/i ) {
-            my $hkey = $1;
-            $rh->{$hkey}{pos} = $2;
-            $rh->{$hkey}{pos} //= 0;
-            @endlines = _delete_header($hkey, $rh->{$hkey}{pos}, \@endlines);
-        }
-        if ( $lfr =~ /^(?:B|T)(.*)/ ) {
-            $ret = $1;
-            if(defined $ret) {
-              $message->{md_ret} = $ret;
-            }
-        }
-        if ( $lfr =~ /^C/ ) {
-           $newbody = 1;
-        }
-        if ( $lfr =~ /^D/ ) {
-          # XXX discard command is not supported by smtpd-filters(7)
-          md_syslog("Warning", "Discard command unsupported, email processing will continue");
-        }
-        if ( $lfr =~ /^M(.*)/ ) {
-           $newctype = $1;
-           push @endlines, "Content-Type: " . percent_decode($newctype);
-        }
-        if ( $lfr =~ /^Q/ ) {
-          # XXX quarantine command is not supported by smtpd-filters(7)
-          md_syslog("Warning", "Quarantine command unsupported, email processing will continue");
-        }
-        if ( $lfr =~ /^R(.*)/ ) {
-          # XXX Add a new recipient to the message
-          md_syslog("Warning", "Adding a new recipient is not supported, email processing will continue");
-        }
-        if ( $lfr =~ /^S(.*)/ ) {
-          # XXX Delete recip from the list of message recipients
-          md_syslog("Warning", "Deleting a new recipient is not supported, email processing will continue");
-        }
-        if ( $lfr =~ /^f(.*)/ ) {
-          # XXX Change the envelope sender to sender
-          md_syslog("Warning", "Changing the envelope sender is not supported, email processing will continue");
-        }
+    for my $u ( @{ $res->{unsupported} } ) {
+        my %what = (
+            Q => 'Quarantine command unsupported',
+            R => 'Adding a new recipient is not supported',
+            S => 'Deleting a recipient is not supported',
+            f => 'Changing the envelope sender is not supported',
+        );
+        _log( 'warning', "$what{ $u->{type} }, email processing will continue" );
     }
-    close $fr;
 
-    my $mimeadded = 0;
-    my $ctypeadded = 0;
-    foreach my $nln (@headers) {
-        my @kv = split( /:/, $nln );
-        if($newctype and not $mimeadded) {
-          if($nln =~ /^MIME\-Version/) {
-            $mimeadded = 1;
-          }
-          if($nln =~ /^Content\-Type/) {
-            $ctypeadded = 1;
-            next;
-          }
+    my @new = apply_header_ops( $headers, $res->{ops} );
+    push @new, 'X-Scanned-By: MIMEDefang ' . $Mail::MIMEDefang::VERSION
+        . ' on ' . _get_realip( $state->{'dest'} )
+        if $xscannedby;
+
+    my @body;
+    if ( $res->{newbody} ) {
+        my $nb = _read_file("$dir/NEWBODY");
+        if ( not defined $nb ) {
+            _log( 'warning', "no NEWBODY file for $message->{'envelope-id'}" );
+            $message->{md_status} = 'temp_error';
+            return;
         }
-        if ( not exists( $rh->{ $kv[0] } ) ) {
-            push @nlines, $nln;
-        }
+        # The file is plain text; smtpd(8) wants dot-stuffed lines.
+        @body = ( '', map { s/\r$//r } map { stuff_line($_) } split /\n/, $nb, -1 );
+        pop @body if @body > 1 and $body[-1] eq '';    # trailing newline
     }
-    if($newctype and not $mimeadded) {
-      push @nlines, "MIME-Version: 1.0";
-      $mimeadded = 1;
+    elsif ( $bodystart < @lines ) {
+        @body = @lines[ $bodystart .. $#lines ];
     }
-    unshift @nlines, @endlines;
-    if ($xscannedby) {
-        my $dest = _get_realip( $state->{'dest'} );
-        push @nlines,
-                'X-Scanned-By: MIMEDefang '
-              . $Mail::MIMEDefang::VERSION
-              . " on $dest";
-    }
-    if ( $newbody and -f $nbody_path ) {
-        push @nlines, '';
-        open( my $fn, '<', $nbody_path );
-        while ( my $lnb = <$fn> ) {
-            chomp $lnb;
-            push @nlines, $lnb;
-        }
-        close $fn;
-        return @nlines;
-    }
-    else {
-        my @body;
-        my $found = 0;
-        foreach my $ln (@lines) {
-            if ( $ln eq '' ) {
-                $found = 1;
-            }
-            if ($found) {
-                push @body, $ln;
-            }
-        }
-        push @nlines, @body;
-        return @nlines;
-    }
+    return ( @new, @body );
 }
 
 sub data_check {
     my ( $phase, $s ) = @_;
 
-    my $state   = $s->{state};
-    my $message = $state->{message};
-    my $buffer  = $message->{md_status};
+    my $message = $s->{state}->{message};
+    my $status  = $message ? $message->{md_status} : undef;
+    my $res     = $message ? $message->{md_result} : undef;
+    my $tempfail = '451 4.3.0 Temporary failure, please try again later.';
 
-    if(not defined $buffer) {
-      message_cleanup($message);
-      return reject => '451 Temporary failure, please try again later.'
+    my @ret;
+    if ( not defined $status or $status eq 'temp_error' ) {
+        @ret = ( reject => $tempfail );
     }
-    my $ret;
-    if ( $buffer =~ /ok/ ) {
-        $ret = $message->{md_ret};
-        if(defined $ret) {
-          message_cleanup($message);
-          return reject => $ret if defined $ret;
-	}
-        message_cleanup($message);
-        return 'proceed';
+    elsif ( $status !~ /^ok\b/ ) {
+        # "error: ..." from the multiplexor; mimedefang(8) tempfails too.
+        ( my $why = $status ) =~ s/\s+$//;
+        _log( 'warning', "multiplexor: $why" );
+        @ret = ( reject => $tempfail );
     }
-    elsif ( $buffer =~ /temp_error/ ) {
-        message_cleanup($message);
-        return reject => '451 Temporary failure, please try again later.';
+    elsif ( $res and ( $res->{action} // '' ) =~ /^(?:reject|tempfail)$/ ) {
+        @ret = ( reject => $res->{reply} );
     }
-    message_cleanup($message);
-    return disconnect => '550 System error.' if $buffer =~ /error/;
+    elsif ( $res and ( $res->{action} // '' ) eq 'discard' ) {
+        _log( 'warning', 'Discard command unsupported, email processing will continue' );
+        @ret = ('proceed');
+    }
+    else {
+        @ret = ('proceed');
+    }
+
+    message_cleanup($message) if $message;
+    return @ret;
 }
 
 sub cleanup {

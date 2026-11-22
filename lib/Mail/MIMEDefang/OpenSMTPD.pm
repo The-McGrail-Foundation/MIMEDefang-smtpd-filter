@@ -38,7 +38,7 @@ our $VERSION = '1.0';
 our @EXPORT_OK = qw(
     split_addr relay_hostname encode_command mx_request
     parse_mx_reply reply_to_decision
-    parse_headers parse_results apply_header_ops
+    parse_headers header_value parse_results apply_header_ops
     stuff_line unstuff_line build_commands
     tls_macros
 );
@@ -226,5 +226,180 @@ sub tls_macros {
     return %m;
 }
 
-#PART-B
+=head2 parse_headers(\@lines)
+
+Splits message lines (without the final C<.>) into headers and body.
+Returns C<(\@headers, $body_index)>.  Each header is a hashref with C<name>,
+C<lc> (lower-cased name) and C<lines>, the raw physical lines including any
+folded continuation lines.  C<$body_index> is the index of the blank line
+that ends the headers, or the number of lines if there is none.
+
+=cut
+
+sub parse_headers {
+    my ($lines) = @_;
+    my @h;
+    my $i = 0;
+    for ( ; $i < @{$lines}; $i++ ) {
+        my $ln = $lines->[$i];
+        last if $ln eq '';
+        if ( $ln =~ /^[ \t]/ and @h ) {
+            push @{ $h[-1]{lines} }, $ln;
+        }
+        elsif ( $ln =~ /^([^\s:]+)[ \t]*:/ ) {
+            push @h, { name => $1, lc => lc $1, lines => [$ln] };
+        }
+        else {
+            push @h, { name => undef, lc => '', lines => [$ln] };
+        }
+    }
+    return ( \@h, $i );
+}
+
+=head2 header_value($header)
+
+The unfolded value of a header returned by L</parse_headers>, without the
+leading white space.
+
+=cut
+
+sub header_value {
+    my ($h) = @_;
+    my $v = join ' ', map { my $l = $_; $l =~ s/^[ \t]+//; $l } @{ $h->{lines} };
+    $v =~ s/^[^:]*:[ \t]*//;
+    return $v;
+}
+
+=head2 parse_results($text)
+
+Parses the C<RESULTS> file written by mimedefang.pl.  Returns a hashref:
+
+ ops         list of { type => H|N|I|J|M, name, idx, value } header changes
+ action      first of 'reject', 'tempfail' or 'discard' found, if any
+ reply       complete SMTP reply for reject and tempfail
+ newbody     true if the body was replaced (C<NEWBODY>)
+ unsupported list of { type => Q|R|S|f, value } requests that cannot be
+             done through smtpd-filters(7)
+
+As in mimedefang(8), header changes are not to be applied when C<action>
+is set.
+
+=cut
+
+sub parse_results {
+    my ($text) = @_;
+    my %r = ( ops => [], action => undef, reply => undef, newbody => 0, unsupported => [] );
+
+    for my $line ( split /\n/, ( $text // '' ) ) {
+        next unless length $line;
+        my $cmd = substr( $line, 0, 1 );
+        my $arg = substr( $line, 1 );
+
+        if ( $cmd eq 'H' ) {                       # add header
+            my ( $n, $v ) = split ' ', $arg, 2;
+            next unless defined $n;
+            push @{ $r{ops} }, { type => 'H', name => percent_decode($n),
+                                 value => percent_decode( $v // '' ) };
+        }
+        elsif ( $cmd eq 'N' or $cmd eq 'I' ) {     # insert / change header
+            my ( $n, $i, $v ) = split ' ', $arg, 3;
+            next unless defined $n and defined $i and $i =~ /^\d+$/;
+            push @{ $r{ops} }, { type => $cmd, name => percent_decode($n),
+                                 idx => $i, value => percent_decode( $v // '' ) };
+        }
+        elsif ( $cmd eq 'J' ) {                    # delete header
+            my ( $n, $i ) = split ' ', $arg, 2;
+            next unless defined $n;
+            $i = 1 if not defined $i or $i !~ /^\d+$/ or $i < 1;
+            push @{ $r{ops} }, { type => 'J', name => percent_decode($n), idx => $i };
+        }
+        elsif ( $cmd eq 'B' or $cmd eq 'T' ) {     # bounce / tempfail
+            next if $r{action};
+            my ( $code, $dsn, $msg ) = split ' ', $arg, 3;
+            my $st = $cmd eq 'B' ? 0 : -1;
+            ( undef, $r{reply} ) = reply_to_decision(
+                {   status  => $st,
+                    code    => percent_decode( $code // '' ),
+                    dsn     => percent_decode( $dsn  // '' ),
+                    message => percent_decode( $msg  // '' ),
+                },
+                $cmd eq 'B' ? 'Message rejected' : 'Temporary failure, please try again later.'
+            );
+            $r{action} = $cmd eq 'B' ? 'reject' : 'tempfail';
+        }
+        elsif ( $cmd eq 'D' ) {
+            $r{action} //= 'discard';
+        }
+        elsif ( $cmd eq 'C' ) {
+            $r{newbody} = 1;
+        }
+        elsif ( $cmd eq 'M' ) {                    # new Content-Type
+            push @{ $r{ops} }, { type => 'M', value => percent_decode($arg) };
+        }
+        elsif ( $cmd =~ /^[QRSf]$/ ) {
+            push @{ $r{unsupported} }, { type => $cmd, value => percent_decode($arg) };
+        }
+    }
+    return \%r;
+}
+
+=head2 apply_header_ops(\@headers, \@ops)
+
+Applies the header changes from L</parse_results> to the headers from
+L</parse_headers>, in order, the way libmilter would, and returns the
+resulting list of physical header lines.  The input is not modified.
+
+ H  add a header at the end
+ N  insert a header so that it is header number idx (0 is the top)
+ I  change the idx'th (1-based) header called name; add it if there is none
+ J  delete the idx'th header called name
+ M  replace Content-Type (and add MIME-Version if missing)
+
+=cut
+
+sub apply_header_ops {
+    my ( $headers, $ops ) = @_;
+    my @h = map { { %{$_}, lines => [ @{ $_->{lines} } ] } } @{$headers};
+
+    my $new = sub {
+        my ( $name, $value ) = @_;
+        return { name => $name, lc => lc $name, lines => [ split /\n/, "$name: $value", -1 ] };
+    };
+
+    for my $op ( @{$ops} ) {
+        my $t = $op->{type};
+        if ( $t eq 'H' ) {
+            push @h, $new->( $op->{name}, $op->{value} );
+        }
+        elsif ( $t eq 'N' ) {
+            my $pos = $op->{idx} > @h ? scalar @h : $op->{idx};
+            splice @h, $pos, 0, $new->( $op->{name}, $op->{value} );
+        }
+        elsif ( $t eq 'I' or $t eq 'J' ) {
+            my ( $n, $found ) = ( lc $op->{name}, 0 );
+            my $at;
+            for my $k ( 0 .. $#h ) {
+                next unless $h[$k]{lc} eq $n;
+                if ( ++$found == $op->{idx} ) { $at = $k; last }
+            }
+            if ( not defined $at ) {
+                push @h, $new->( $op->{name}, $op->{value} ) if $t eq 'I';
+            }
+            elsif ( $t eq 'I' ) {
+                $h[$at] = $new->( $h[$at]{name}, $op->{value} );
+            }
+            else {
+                splice @h, $at, 1;
+            }
+        }
+        elsif ( $t eq 'M' ) {
+            @h = grep { $_->{lc} ne 'content-type' } @h;
+            push @h, $new->( 'MIME-Version', '1.0' )
+                unless grep { $_->{lc} eq 'mime-version' } @h;
+            push @h, $new->( 'Content-Type', $op->{value} );
+        }
+    }
+    return map { @{ $_->{lines} } } @h;
+}
+
 1;

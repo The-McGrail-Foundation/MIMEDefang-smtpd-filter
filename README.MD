@@ -13,7 +13,7 @@ The program has some parameters to modify its behavior.
 
 -r run relay check by calling filter_relay sub in mimedefang-filter(5)
 
--H run helo check by calling helo_check sub in mimedefang-filter(5)
+-H run helo check by calling filter_helo sub in mimedefang-filter(5)
 
 -X Do not add an X-Scanned-By: header.
 

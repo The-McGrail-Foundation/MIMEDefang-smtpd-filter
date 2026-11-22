@@ -47,7 +47,7 @@ The program has some parameters to modify its behavior.
 
 -r	performs a relay check by calling filter_relay sub in mimedefang-filter(5)
 
--H	performs a relay check by calling filter_helo sub in mimedefang-filter(5)
+-H	performs a HELO check by calling filter_helo sub in mimedefang-filter(5)
 
 -X	Do not add an X-Scanned-By: header.
 

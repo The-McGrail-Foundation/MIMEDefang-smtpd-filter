@@ -49,7 +49,7 @@ Mail::MIMEDefang::OpenSMTPD - helpers for the MIMEDefang OpenSMTPD filter
 
 =head1 DESCRIPTION
 
-This module holds the parts of filter-mimedefang.pl that do not need a
+This module holds the parts of filter-mimedefang that do not need a
 running smtpd(8): talking to mimedefang-multiplexor(8), parsing its answers
 and the C<RESULTS> file, and rewriting message headers.  It is split out so
 that it can be unit tested.

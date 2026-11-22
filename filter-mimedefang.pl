@@ -27,7 +27,7 @@ use warnings;
 
 =head1 NAME
 
-MIMEDefang-smtpd-filter - an OpenSMTPD filter for MIMEDefang
+filter-mimedefang - an OpenSMTPD filter for MIMEDefang
 
 =head1 DESCRIPTION
 
@@ -35,8 +35,12 @@ MIMEDefang-smtpd-filter is an OpenSMTPD filter to integrate MIMEDefang and OpenS
 
 To enable the filter just add the following lines into your smtpd.conf:
 
-    filter "mimedefang" proc-exec "filter-mimedefang.pl" user _mdefang group _mdefang
+    filter "mimedefang" proc-exec "filter-mimedefang" user _mdefang group _mdefang
     listen on all filter "mimedefang"
+
+The filter is installed in /usr/local/libexec/smtpd, where smtpd(8) looks
+up a relative proc-exec path.  If it was installed somewhere else, give the
+full path.
 
 =head2 USAGE
 

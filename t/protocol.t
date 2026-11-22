@@ -4,6 +4,7 @@ use Test::More;
 use File::Temp qw( tempdir );
 use IO::Socket::UNIX;
 
+use lib 'lib';
 use Mail::MIMEDefang::OpenSMTPD qw(
     split_addr relay_hostname encode_command mx_request
     parse_mx_reply reply_to_decision stuff_line unstuff_line tls_macros

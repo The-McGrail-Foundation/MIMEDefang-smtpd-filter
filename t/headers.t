@@ -2,6 +2,7 @@ use strict;
 use warnings;
 use Test::More;
 
+use lib 'lib';
 use Mail::MIMEDefang::OpenSMTPD
     qw( parse_headers header_value parse_results apply_header_ops );
 

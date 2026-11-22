@@ -199,6 +199,41 @@ sub reply_to_decision {
     return ( 'reject', "$code $dsn $msg" );
 }
 
+=head2 build_commands(%args)
+
+Returns the text of the C<COMMANDS> file for mimedefang.pl.  Arguments:
+C<sender>, C<recipients> (array ref), C<msgid>, C<qid>, C<helo>,
+C<subject> (already percent-encoded), C<relay_ip>, C<mx_id> and C<macros>
+(hash ref of Sendmail macro name to value, written as C<=name value>).
+Addresses are written inside angle brackets, as Sendmail does.
+
+=cut
+
+sub build_commands {
+    my (%a) = @_;
+    my $addr = sub {
+        my $x = shift // '';
+        $x = "<$x>" unless $x =~ /^<.*>$/;
+        return $x;
+    };
+    my @l;
+    my $sender = $addr->( $a{sender} );
+    push @l, "S$sender", "=mail_addr $sender";
+    push @l, "X$a{msgid}" if defined $a{msgid};
+    push @l, "Q$a{qid}"   if defined $a{qid};
+    if ( defined $a{helo} ) {
+        push @l, "H$a{helo}", "E$a{helo}", "=mail_host $a{helo}.";
+    }
+    my %m = %{ $a{macros} // {} };
+    push @l, map {"=$_ $m{$_}"} grep { defined $m{$_} and length $m{$_} } sort keys %m;
+    push @l, "U$a{subject}" if defined $a{subject};
+    push @l, "I$a{relay_ip}" if defined $a{relay_ip};
+    push @l, "i$a{mx_id}"    if defined $a{mx_id};
+    push @l, map { 'R' . $addr->($_) . ' ? ? ?' } @{ $a{recipients} // [] };
+    push @l, 'F';
+    return join( "\n", @l ) . "\n";
+}
+
 =head2 stuff_line($line) / unstuff_line($line)
 
 Add or remove SMTP dot-stuffing on one line.

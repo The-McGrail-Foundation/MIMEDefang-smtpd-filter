@@ -72,7 +72,7 @@ use Mail::MIMEDefang::OpenSMTPD qw(
     split_addr relay_hostname encode_command mx_request
     parse_mx_reply reply_to_decision
     parse_headers header_value parse_results apply_header_ops
-    stuff_line unstuff_line
+    stuff_line unstuff_line build_commands tls_macros
 );
 
 # This lets us see if there are other modules we may need to preload
@@ -130,6 +130,8 @@ my $filter = OpenSMTPd::Filter->new(
     on    => {
         report => { 'smtp-in' => {
             'link-disconnect' => \&cleanup,
+            'tx-reset'        => \&cleanup,
+            'tx-rollback'     => \&cleanup,
         } },
         filter => {
             'smtp-in' => {
@@ -217,6 +219,30 @@ sub helo_check {
         'helook', $src_ip, $host, $identity, $src_port, $dst_ip, $dst_port, _qid($s) );
 }
 
+# Recipients accepted by smtpd(8) for this transaction, in order.
+sub _recipients {
+    my ( $s, $message ) = @_;
+    my $mid = $message->{'message-id'} // '';
+    my @r = map { $_->{address} }
+        grep {
+            ( $_->{event} // '' ) eq 'tx-rcpt'
+                and ( $_->{'message-id'} // '' ) eq $mid
+                and ( $_->{result} // '' ) eq 'ok'
+                and defined $_->{address}
+        } @{ $s->{events} // [] };
+    return @r ? @r : @{ $message->{'rcpt-to'} // [] };
+}
+
+# Sendmail macros that filters expect, derived from what smtpd(8) reports.
+sub _macros {
+    my ($state) = @_;
+    my %m = tls_macros( $state->{'tls-string'} );
+    $m{auth_authen} = $state->{username}
+        if defined $state->{username}
+        and ( $state->{result} // 'pass' ) eq 'pass';
+    return \%m;
+}
+
 # Create (or reuse) the MIMEDefang spool directory of a message.
 sub _spool_dir {
     my ($message) = @_;
@@ -282,31 +308,17 @@ sub data_save {
     close $fi;
 
     open( my $fc, '>', "$dir/COMMANDS" ) or return;
-    my $sender = '<' . $message->{'mail-from'} . '>';
-    print $fc "S$sender\n";
-    print $fc "=mail_addr $sender\n";
-    my $msgid = $message->{'message-id'};
-    print $fc "X$msgid\n";
-    my $qid = $message->{'envelope-id'};
-    print $fc "Q$qid\n";
-    my $identity = $state->{'identity'};
-    print $fc "H$identity\n";
-    print $fc "E$identity\n";
-    print $fc "=mail_host $identity" . ".\n";
-
-    if ( defined $state->{'username'} ) {
-        my $username = $state->{'username'};
-        print $fc "=auth_authen $username\n";
-    }
-    print $fc "U$subject\n" if defined $subject;
-
-    my $realrelay = _get_realip( $state->{'src'} );
-    print $fc "I$realrelay\n" if defined $realrelay;
-    print $fc "i$message->{'md_mx_id'}\n" if defined $message->{'md_mx_id'};
-    foreach my $rcpt ( ( @{ $message->{'rcpt-to'} } )[0] ) {
-        print $fc "R$rcpt ? ? ?\n" if defined $rcpt;
-    }
-    print $fc "F\n";
+    print {$fc} build_commands(
+        sender     => $message->{'mail-from'},
+        recipients => [ _recipients( $s, $message ) ],
+        msgid      => $message->{'message-id'},
+        qid        => $message->{'envelope-id'},
+        helo       => $state->{identity},
+        subject    => $subject,
+        relay_ip   => _get_realip( $state->{src} ),
+        mx_id      => $message->{md_mx_id},
+        macros     => _macros($state),
+    );
     close $fc;
 
     _log( 'routine', "checking message $message->{'envelope-id'}" );
@@ -393,21 +405,15 @@ sub data_check {
     return @ret;
 }
 
+# Remove the spool directories of every transaction of the session.
 sub cleanup {
     my ( $phase, $s ) = @_;
-
-    my $state   = $s->{state};
-    my $message = $state->{message};
-
-    if(not $debug) {
-      rmtree( $message->{md_spool_dir} ) if defined $message->{md_spool_dir};
-    }
+    message_cleanup($_) for @{ $s->{messages} // [] };
 }
 
 sub message_cleanup {
     my $message = shift;
 
-    if(not $debug) {
-      rmtree( $message->{md_spool_dir} ) if defined $message->{md_spool_dir};
-    }
+    return if $debug;
+    rmtree( delete $message->{md_spool_dir} ) if defined $message->{md_spool_dir};
 }

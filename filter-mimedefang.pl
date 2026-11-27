@@ -157,6 +157,8 @@ if (HAS_UNVEIL) {
     # Needed for rmtree to work
     unveil( '/', "r" ) || croak "Unable to unveil: $!";
     unveil( $MDSPOOL_PATH, "rwcx" ) || croak "Unable to unveil: $!";
+    # connect(2) to the multiplexor socket needs "w", and -m may point outside the spool
+    unveil( $SOCK_PATH, "rw" )      || croak "Unable to unveil $SOCK_PATH: $!";
     unveil()                        || croak "Unable to lock unveil: $!";
 }
 

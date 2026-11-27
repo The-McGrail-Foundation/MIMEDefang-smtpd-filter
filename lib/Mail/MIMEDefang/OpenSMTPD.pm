@@ -312,7 +312,7 @@ Parses the C<RESULTS> file written by mimedefang.pl.  Returns a hashref:
  ops         list of { type => H|N|I|J|M, name, idx, value } header changes
  action      first of 'reject', 'tempfail' or 'discard' found, if any
  reply       complete SMTP reply for reject and tempfail
- newbody     true if the body was replaced (C<NEWBODY>)
+ newbody     true if the body was replaced (NEWBODY)
  unsupported list of { type => Q|R|S|f, value } requests that cannot be
              done through smtpd-filters(7)
 

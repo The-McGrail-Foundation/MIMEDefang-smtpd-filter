@@ -5,13 +5,18 @@ use 5.016;
 use ExtUtils::MakeMaker;
 
 # smtpd(8) looks up relative proc-exec paths in /usr/local/libexec/smtpd,
-# install the filter there unless the user chose an installation tree or a
-# script directory (INSTALL_BASE, PREFIX, INSTALL*SCRIPT), e.g. via local::lib.
+# install the filter there.  With PREFIX (e.g. OpenBSD ports) use
+# $(PREFIX)/libexec/smtpd instead; leave the defaults alone if the user chose
+# an installation tree or a script directory (INSTALL_BASE, INSTALL*SCRIPT),
+# e.g. via local::lib.
 my $SMTPD_LIBEXEC = '/usr/local/libexec/smtpd';
 my @user_opts = ( @ARGV, split ' ', $ENV{PERL_MM_OPT} // '' );
 my %script_dir;
-unless ( grep { /^(?:INSTALL_BASE|PREFIX|INSTALL\w*SCRIPT)=/ } @user_opts ) {
-    %script_dir = map { $_ => $SMTPD_LIBEXEC }
+unless ( grep { /^(?:INSTALL_BASE|INSTALL\w*SCRIPT)=/ } @user_opts ) {
+    my $dir = ( grep { /^PREFIX=/ } @user_opts )
+        ? '$(PREFIX)/libexec/smtpd'
+        : $SMTPD_LIBEXEC;
+    %script_dir = map { $_ => $dir }
         qw( INSTALLSCRIPT INSTALLSITESCRIPT INSTALLVENDORSCRIPT );
 }
 

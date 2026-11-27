@@ -1,5 +1,10 @@
 2026-11-27 Giovanni Bechis <giovanni@paclan.it>
 
+	* Release 1.1
+	* fix filter when using a non default socket path on OpenBSD
+
+2026-11-27 Giovanni Bechis <giovanni@paclan.it>
+
 	* Release 1.0
 	* Helper code moved into the new Perl module
 	  Mail::MIMEDefang::OpenSMTPD

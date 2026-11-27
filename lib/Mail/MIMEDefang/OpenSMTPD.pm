@@ -33,7 +33,7 @@ use Socket qw( SOCK_STREAM SHUT_WR );
 
 use Mail::MIMEDefang;
 
-our $VERSION = '1.0';
+our $VERSION = '1.1';
 
 our @EXPORT_OK = qw(
     split_addr relay_hostname encode_command mx_request
